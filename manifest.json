@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "io.tmstack.emojibako",
+  "name": "EmojiBako",
+  "version": "0.1.0",
+  "author": "tmstack",
+  "description": "Emoji picker with Japanese search",
+  "kinds": ["overlay"],
+  "entryPoints": { "overlay": "EmojiBako.qml" }
+}

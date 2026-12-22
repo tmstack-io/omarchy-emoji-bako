@@ -1,0 +1,65 @@
+#!/bin/bash
+
+# 絵文字を作業中のアプリに入力する。
+# クリップボードに絵文字を置いて Shift+Insert を送り、そのあと元の内容を書き戻す。
+#
+# 使い方: insert <絵文字>
+
+emoji="${1:-}"
+[[ -n $emoji ]] || exit 0
+
+# Shift+Insert を送ってから書き戻すまでの秒数。貼り付け先がクリップボードを読むのを待つ
+delay=1
+config="${XDG_CONFIG_HOME:-$HOME/.config}/emojibako/config.json"
+if [[ -r $config ]]; then
+  configured=$(jq -r '.clipboardRestoreDelay | select(type == "number" and . > 0)' "$config" 2>/dev/null)
+  [[ -n $configured ]] && delay=$configured
+fi
+
+saved=""
+trap '[[ -n $saved ]] && rm -f -- "$saved"' EXIT
+
+# 1. 今のクリップボードを退避する。退避するのは1つの形式だけ（wl-copy は1回に1つの形式しか提供できない）
+#    クリップボードの持ち主が応答しないことがあるので、読み出しには時間の上限を付ける
+types=$(timeout 2s wl-paste --list-types 2>/dev/null)
+saved_type=""
+if [[ -n $types ]]; then
+  for candidate in "text/plain;charset=utf-8" "text/plain" "image/png"; do
+    if grep -qxF -- "$candidate" <<<"$types"; then
+      saved_type=$candidate
+      break
+    fi
+  done
+  [[ -n $saved_type ]] || saved_type=$(head -n 1 <<<"$types")
+
+  saved=$(mktemp --tmpdir="${XDG_RUNTIME_DIR:-/tmp}" emojibako-clipboard.XXXXXX) || saved=""
+  if [[ -n $saved ]] && ! timeout 2s wl-paste --no-newline --type "$saved_type" >"$saved" 2>/dev/null; then
+    rm -f -- "$saved"
+    saved=""
+  fi
+fi
+
+# 2. 絵文字を置く。--sensitive はクリップボードの履歴に残さないための印
+printf '%s' "$emoji" | wl-copy --type text/plain --sensitive --foreground &
+copy_pid=$!
+
+# 3. フォーカスが元のアプリに戻るのを待ってから、4. 貼り付ける
+sleep 0.15
+wtype -M shift -k Insert -m shift 2>/dev/null || true
+
+# 5. 貼り付け先が読むのを待つ
+sleep "$delay"
+
+# 6. wl-copy --foreground は、ほかのプログラムがクリップボードを取ると自分で終了する。
+#    まだ動いていれば、待つあいだに利用者は何もコピーしていないので、止めて元の内容を書き戻す。
+#    終わっていれば、利用者がコピーした内容を残す
+if kill -0 "$copy_pid" 2>/dev/null; then
+  kill "$copy_pid" 2>/dev/null
+  wait "$copy_pid" 2>/dev/null
+  if [[ -n $saved ]]; then
+    restore=(wl-copy --type "$saved_type")
+    # パスワード管理ソフトが置いた内容は、書き戻したあとも履歴に残さない
+    grep -qxF 'x-kde-passwordManagerHint' <<<"$types" && restore+=(--sensitive)
+    "${restore[@]}" <"$saved"
+  fi
+fi

@@ -1,0 +1,43 @@
+#!/bin/bash
+
+# 使用回数を、使用回数のバックアップとして書き出す。
+# ファイルはカレントディレクトリに作る。形式は macOS版 EmojiBako と同じ。
+#
+# 使い方: usage-export
+
+set -euo pipefail
+
+japanese=0
+[[ ${LC_ALL:-${LC_MESSAGES:-${LANG:-}}} == ja* ]] && japanese=1
+say() { if (( japanese )); then printf '%s\n' "$1"; else printf '%s\n' "$2"; fi; }
+
+usage_file="${XDG_STATE_HOME:-$HOME/.local/state}/emojibako/usage.json"
+
+counts='{}'
+if [[ -e $usage_file ]]; then
+  # UsageStore.js の parseUsage と同じ規則
+  if ! counts=$(jq -ce '
+    if type == "object" and (.counts | type) == "object"
+      and ([.counts[] | type == "number" and . == floor and . > 0 and . <= 1000000000] | all)
+    then .counts | map_values(floor)
+    else empty end' "$usage_file" 2>/dev/null) || [[ -z $counts ]]; then
+    say "使用回数のファイルを読めません: $usage_file" "Cannot read the usage file: $usage_file" >&2
+    exit 1
+  fi
+fi
+
+computer=$(uname -n)
+file="EmojiBako-usage-${computer//[\/:]/-}-$(date +%F).json"
+
+jq -n \
+  --arg exportedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --arg computerName "$computer" \
+  --argjson counts "$counts" '{
+    format: "io.tmstack.EmojiBako.usageBackup",
+    formatVersion: 1,
+    exportedAt: $exportedAt,
+    computerName: $computerName,
+    counts: $counts
+  }' >"$file"
+
+say "書き出しました: $PWD/$file" "Exported: $PWD/$file"

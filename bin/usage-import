@@ -1,0 +1,110 @@
+#!/bin/bash
+
+# 使用回数のバックアップを読み込む。
+# 使用回数を、バックアップの内容で置き換える（足し合わせない）。
+# 読み込めないファイルは、理由を表示して 0 以外で終了する。使用回数は変えない。
+#
+# 使い方: usage-import [--yes] <ファイル>
+#   --yes  確認を求めずに読み込む
+
+set -euo pipefail
+
+japanese=0
+[[ ${LC_ALL:-${LC_MESSAGES:-${LANG:-}}} == ja* ]] && japanese=1
+say() { if (( japanese )); then printf '%s\n' "$1"; else printf '%s\n' "$2"; fi; }
+
+assume_yes=0
+file=""
+while (( $# > 0 )); do
+  case "$1" in
+  -y | --yes) assume_yes=1 ;;
+  -h | --help)
+    say "使い方: usage-import [--yes] <ファイル>" "Usage: usage-import [--yes] <file>"
+    exit 0
+    ;;
+  *) file="$1" ;;
+  esac
+  shift
+done
+
+if [[ -z $file ]]; then
+  say "使い方: usage-import [--yes] <ファイル>" "Usage: usage-import [--yes] <file>" >&2
+  exit 2
+fi
+if [[ ! -r $file ]]; then
+  say "ファイルを読めません: $file" "Cannot read the file: $file" >&2
+  exit 1
+fi
+
+# UsageStore.js の validateBackup と同じ規則を、同じ順に確かめる。
+# 最初に当てはまった理由を返す（別のファイルや新しい形式を「壊れている」と伝えないため）
+iso_8601='^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):?[0-5][0-9])$'
+result=$(jq -cs --arg iso "$iso_8601" '
+  def is_integer: type == "number" and . == floor;
+  if length != 1 then {reason: "notBackup"}
+  else .[0]
+    | if type != "object" or .format != "io.tmstack.EmojiBako.usageBackup" then {reason: "notBackup"}
+      elif (.formatVersion | is_integer | not) then {reason: "corrupted"}
+      elif .formatVersion != 1 then {reason: "unsupportedVersion"}
+      elif (.exportedAt | type) != "string" or (.exportedAt | test($iso) | not) then {reason: "corrupted"}
+      elif (.computerName | type) != "string" then {reason: "corrupted"}
+      elif (.counts | type) != "object" then {reason: "corrupted"}
+      elif ([.counts[] | is_integer] | all | not) then {reason: "corrupted"}
+      else
+        # 文字コード順で最初の1つ
+        ([.counts | to_entries[] | select(.value <= 0 or .value > 1000000000) | .key] | sort_by(explode)) as $out_of_range
+        | if ($out_of_range | length) > 0 then {reason: "invalidCount", emoji: $out_of_range[0]}
+          else {exportedAt, computerName, counts: (.counts | map_values(floor))}
+          end
+      end
+  end' "$file" 2>/dev/null) || result='{"reason":"notBackup"}'
+
+case "$(jq -r '.reason // ""' <<<"$result")" in
+"") ;;
+notBackup)
+  say "EmojiBakoの使用回数のバックアップではありません。" "This is not an EmojiBako usage backup." >&2
+  exit 1
+  ;;
+unsupportedVersion)
+  say "このバージョンのEmojiBakoでは読み込めない形式です。新しいバージョンのEmojiBakoで書き出したバックアップかもしれません。" \
+    "This version of EmojiBako cannot read this format. The backup may come from a newer version of EmojiBako." >&2
+  exit 1
+  ;;
+invalidCount)
+  emoji=$(jq -r '.emoji' <<<"$result")
+  say "バックアップに不正な使用回数があります（$emoji）。" "The backup has an invalid usage count ($emoji)." >&2
+  exit 1
+  ;;
+*)
+  say "バックアップの内容が壊れています。" "The backup is corrupted." >&2
+  exit 1
+  ;;
+esac
+
+computer=$(jq -r '.computerName' <<<"$result")
+exported_at=$(jq -r '.exportedAt' <<<"$result")
+kinds=$(jq -r '.counts | length' <<<"$result")
+
+say "書き出したコンピュータ: $computer" "Exported from: $computer"
+say "書き出した日時: $exported_at" "Exported at: $exported_at"
+say "絵文字の種類: $kinds" "Emojis: $kinds"
+
+if (( ! assume_yes )); then
+  say "今の使用回数を、このバックアップの内容で置き換えます。" "This replaces the current usage counts with this backup."
+  if (( japanese )); then prompt="読み込みますか？ [y/N] "; else prompt="Import? [y/N] "; fi
+  answer=""
+  read -r -p "$prompt" answer || true
+  if [[ ! $answer =~ ^[Yy] ]]; then
+    say "読み込みをやめました。" "Import cancelled."
+    exit 1
+  fi
+fi
+
+usage_file="${XDG_STATE_HOME:-$HOME/.local/state}/emojibako/usage.json"
+mkdir -p "$(dirname "$usage_file")"
+tmp=$(mktemp "$usage_file.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+jq '{counts: .counts}' <<<"$result" >"$tmp"
+mv -- "$tmp" "$usage_file"
+
+say "読み込みました。" "Imported."
